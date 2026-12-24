@@ -1,0 +1,394 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Ground Truth Inspector</title>
+<style>
+  :root { --bg:#14161a; --panel:#1e2127; --line:#2e323a; --text:#e6e8eb; --muted:#9aa1ab; --accent:#4f9cf9; }
+  * { box-sizing: border-box; }
+  body { margin:0; font-family: system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; background:var(--bg); color:var(--text); height:100vh; display:flex; flex-direction:column; }
+  header { display:flex; flex-wrap:wrap; gap:12px; align-items:center; padding:12px 16px; background:var(--panel); border-bottom:1px solid var(--line); }
+  h1 { font-size:16px; margin:0 12px 0 0; font-weight:600; }
+  .picker { display:flex; align-items:center; gap:8px; }
+  .picker label { background:var(--accent); color:#fff; padding:8px 14px; border-radius:6px; cursor:pointer; font-size:14px; white-space:nowrap; }
+  .picker label:hover { filter:brightness(1.1); }
+  .picker input { display:none; }
+  .picker span { font-size:13px; color:var(--muted); max-width:220px; overflow:hidden; text-overflow:ellipsis; white-space:nowrap; }
+  .stats { margin-left:auto; font-size:13px; color:var(--muted); }
+  main { flex:1; display:flex; min-height:0; }
+  #viewer { flex:1; display:flex; align-items:center; justify-content:center; padding:12px; min-width:0; position:relative; }
+  canvas { max-width:100%; max-height:100%; background:#000; box-shadow:0 0 0 1px var(--line); }
+  #placeholder { color:var(--muted); text-align:center; line-height:1.6; }
+  aside { width:300px; background:var(--panel); border-left:1px solid var(--line); padding:14px; overflow:auto; font-size:13px; }
+  aside h2 { font-size:13px; text-transform:uppercase; letter-spacing:.05em; color:var(--muted); margin:14px 0 6px; }
+  aside h2:first-child { margin-top:0; }
+  .name { word-break:break-all; }
+  pre { background:#111317; border:1px solid var(--line); padding:8px; border-radius:6px; white-space:pre-wrap; word-break:break-all; max-height:300px; overflow:auto; margin:0; }
+  .obj { display:flex; align-items:center; gap:6px; padding:2px 0; }
+  .swatch { width:12px; height:12px; border-radius:2px; flex:none; }
+  footer { display:flex; justify-content:center; align-items:center; gap:12px; padding:10px; background:var(--panel); border-top:1px solid var(--line); }
+  button { background:#2b3038; color:var(--text); border:1px solid var(--line); padding:8px 18px; border-radius:6px; font-size:14px; cursor:pointer; }
+  button:hover:not(:disabled) { background:#353b45; }
+  button:disabled { opacity:.4; cursor:default; }
+  #jump { width:70px; background:#111317; color:var(--text); border:1px solid var(--line); border-radius:6px; padding:7px; text-align:center; font-size:14px; }
+  .opts { display:flex; gap:12px; font-size:13px; color:var(--muted); margin-left:16px; }
+  .warn { color:#f0b44f; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Ground Truth Inspector</h1>
+  <div class="picker">
+    <label for="imgInput">1. Select image folder</label>
+    <input type="file" id="imgInput" webkitdirectory directory multiple>
+    <span id="imgInfo">No folder selected</span>
+  </div>
+  <div class="picker">
+    <label for="lblInput">2. Select label folder</label>
+    <input type="file" id="lblInput" webkitdirectory directory multiple>
+    <span id="lblInfo">No folder selected</span>
+  </div>
+  <div class="stats" id="stats"></div>
+</header>
+
+<main>
+  <div id="viewer">
+    <div id="placeholder">
+      Select an <b>image folder</b> and a <b>label folder</b> from your computer.<br>
+      Images and labels are matched by file name (e.g. <code>cat_01.jpg</code> ↔ <code>cat_01.txt</code>).<br>
+      Supported labels: YOLO <code>.txt</code> (boxes or polygons), LabelMe <code>.json</code>, Pascal VOC <code>.xml</code>, or any plain text.<br>
+      Nothing is uploaded: all files stay on your computer.
+    </div>
+    <canvas id="canvas" hidden></canvas>
+  </div>
+  <aside id="side" hidden>
+    <h2>Image</h2><div class="name" id="imgName"></div>
+    <h2>Label</h2><div class="name" id="lblName"></div>
+    <h2>Objects</h2><div id="objList"></div>
+    <h2>Raw label</h2><pre id="raw"></pre>
+  </aside>
+</main>
+
+<footer>
+  <button id="prevBtn" disabled>◀ Previous</button>
+  <input id="jump" type="number" min="1" disabled> <span id="total">/ 0</span>
+  <button id="nextBtn" disabled>Next ▶</button>
+  <div class="opts">
+    <label><input type="checkbox" id="showBoxes" checked> Show labels</label>
+    <label><input type="checkbox" id="onlyMatched" checked> Only matched pairs</label>
+  </div>
+</footer>
+
+<script src="pako_inflate.min.js"></script>
+<script src="UTIF.js"></script>
+<script>
+const IMG_EXT = ['jpg','jpeg','png','bmp','gif','webp','tif','tiff'];
+const LBL_EXT = ['txt','json','xml','csv'];
+const COLORS = ['#ff4d4f','#52c41a','#1890ff','#faad14','#eb2f96','#13c2c2','#a0d911','#722ed1','#fa8c16','#2f54eb','#f5222d','#fadb14'];
+
+let images = new Map();   // stem -> File
+let labels = new Map();   // stem -> File
+// Default class names (from KUVDL-annotator app.py DEFAULT_CLASSES, 0-based IDs).
+// A classes.txt / obj.names / data.yaml in the label folder overrides these.
+const DEFAULT_CLASSES = ['Band Neutrophil', 'Basophil', 'Blast cell', 'Eosinophil', 'Lymphocyte',
+  'Mast cell', 'Monocyte', 'Segmented Neutrophil', 'Toxic neutrophil',
+  'nRBC', 'Giant platelet', 'Macrophage'];
+let classNames = [...DEFAULT_CLASSES];
+let items = [];           // [{stem, img, lbl}]
+let idx = 0;
+let currentUrl = null;
+
+const $ = id => document.getElementById(id);
+const ext = n => n.split('.').pop().toLowerCase();
+const stem = n => n.replace(/\.[^.]+$/, '').toLowerCase();
+const natural = new Intl.Collator(undefined, { numeric: true, sensitivity: 'base' });
+
+$('imgInput').addEventListener('change', e => {
+  images = new Map();
+  for (const f of e.target.files) if (IMG_EXT.includes(ext(f.name))) images.set(stem(f.name), f);
+  $('imgInfo').textContent = folderName(e.target.files) + ` (${images.size} images)`;
+  rebuild();
+});
+
+$('lblInput').addEventListener('change', async e => {
+  labels = new Map();
+  classNames = [...DEFAULT_CLASSES];
+  for (const f of e.target.files) {
+    const n = f.name.toLowerCase();
+    if (n === 'classes.txt' || n === 'obj.names' || n.endsWith('.names')) {
+      classNames = (await f.text()).split(/\r?\n/).map(s => s.trim()).filter(Boolean);
+      continue;
+    }
+    if (n === 'data.yaml' || n === 'dataset.yaml') { classNames = parseYamlNames(await f.text()) || classNames; continue; }
+    if (LBL_EXT.includes(ext(f.name))) labels.set(stem(f.name), f);
+  }
+  $('lblInfo').textContent = folderName(e.target.files) + ` (${labels.size} labels)`;
+  rebuild();
+});
+
+function folderName(files) {
+  if (!files.length) return 'Empty folder';
+  return files[0].webkitRelativePath.split('/')[0] || 'Folder';
+}
+
+function parseYamlNames(txt) {
+  const inline = txt.match(/^names\s*:\s*\[(.*)\]/m);
+  if (inline) return inline[1].split(',').map(s => s.trim().replace(/^['"]|['"]$/g, ''));
+  const block = txt.match(/^names\s*:\s*\n((?:\s+.*\n?)+)/m);
+  if (block) return block[1].split('\n').map(l => l.trim()).filter(Boolean)
+    .map(l => l.replace(/^(-|\d+\s*:)\s*/, '').replace(/^['"]|['"]$/g, ''));
+  return null;
+}
+
+function rebuild() {
+  const onlyMatched = $('onlyMatched').checked;
+  const stems = new Set([...images.keys(), ...(onlyMatched ? [] : labels.keys())]);
+  items = [...stems]
+    .filter(s => images.has(s) && (!onlyMatched || labels.has(s)))
+    .sort(natural.compare)
+    .map(s => ({ stem: s, img: images.get(s), lbl: labels.get(s) || null }));
+
+  const matched = [...images.keys()].filter(s => labels.has(s)).length;
+  const parts = [];
+  if (images.size || labels.size) parts.push(`${matched} matched`);
+  if (images.size && labels.size) {
+    const noLbl = images.size - matched, noImg = labels.size - matched;
+    if (noLbl) parts.push(`<span class="warn">${noLbl} images without label</span>`);
+    if (noImg) parts.push(`<span class="warn">${noImg} labels without image</span>`);
+  }
+  $('stats').innerHTML = parts.join(' · ');
+
+  idx = 0;
+  show();
+}
+
+async function show() {
+  const has = items.length > 0;
+  $('placeholder').hidden = has;
+  $('canvas').hidden = !has;
+  $('side').hidden = !has;
+  $('prevBtn').disabled = !has || idx === 0;
+  $('nextBtn').disabled = !has || idx >= items.length - 1;
+  $('jump').disabled = !has;
+  $('total').textContent = '/ ' + items.length;
+  if (!has) {
+    if (images.size && labels.size) $('placeholder').innerHTML = 'No image/label pairs with matching file names were found.';
+    return;
+  }
+  $('jump').value = idx + 1;
+
+  const item = items[idx];
+  const myIdx = idx;
+  $('imgName').textContent = item.img.webkitRelativePath || item.img.name;
+  $('lblName').textContent = item.lbl ? (item.lbl.webkitRelativePath || item.lbl.name) : '— no label file —';
+
+  if (currentUrl) URL.revokeObjectURL(currentUrl);
+  currentUrl = URL.createObjectURL(item.img);
+  const isTiff = ['tif', 'tiff'].includes(ext(item.img.name));
+  const [img, rawText] = await Promise.all([isTiff ? loadTiff(item.img) : loadImage(currentUrl), item.lbl ? item.lbl.text() : Promise.resolve('')]);
+  if (myIdx !== idx) return; // user moved on meanwhile
+
+  $('raw').textContent = rawText || '(empty)';
+  if (img.failed || !img.naturalWidth) {
+    lastDraw = null;
+    $('canvas').hidden = true;
+    $('placeholder').hidden = false;
+    $('placeholder').innerHTML = `<b class="warn">Cannot display this image:</b> ${escapeHtml(item.img.name)}<br>` +
+      (img.error ? `TIFF decoder error: ${escapeHtml(img.error)}<br>Make sure <code>UTIF.js</code> and <code>pako_inflate.min.js</code> are in the same folder as this page.`
+                 : `Format <code>.${escapeHtml(ext(item.img.name))}</code> may not be supported by the browser ` +
+                   `(supported: JPG, PNG, BMP, GIF, WEBP, TIFF), or the file is damaged.`);
+    listObjects([]);
+    return;
+  }
+  const objects = item.lbl ? parseLabel(item.lbl.name, rawText, img.naturalWidth, img.naturalHeight) : [];
+  draw(img, objects);
+  listObjects(objects);
+}
+
+// TIFF is not supported by browsers: decode with UTIF.js (local file) into a canvas.
+async function loadTiff(file) {
+  try {
+    if (typeof UTIF === 'undefined') throw new Error('UTIF.js not loaded');
+    const buf = await file.arrayBuffer();
+    const ifds = UTIF.decode(buf);
+    const page = ifds.find(p => p.t256) || ifds[0];
+    UTIF.decodeImage(buf, page, ifds);
+    const w = page.width, h = page.height;
+    const bps = page.t258 ? page.t258[0] : 1;
+    const spp = page.t277 ? page.t277[0] : 1;
+    const fmt = page.t339 ? page.t339[0] : 1; // 1 uint, 2 int, 3 float
+    let rgba;
+    if (spp === 1 && (bps === 16 || bps === 32)) {
+      // High bit-depth grayscale: stretch min..max to 0..255 so it isn't black
+      const d = page.data;
+      const arr = bps === 16
+        ? (fmt === 2 ? new Int16Array(d.buffer, d.byteOffset, w * h) : new Uint16Array(d.buffer, d.byteOffset, w * h))
+        : (fmt === 3 ? new Float32Array(d.buffer, d.byteOffset, w * h) : (fmt === 2 ? new Int32Array(d.buffer, d.byteOffset, w * h) : new Uint32Array(d.buffer, d.byteOffset, w * h)));
+      let mn = Infinity, mx = -Infinity;
+      for (let i = 0; i < arr.length; i++) { const v = arr[i]; if (v < mn) mn = v; if (v > mx) mx = v; }
+      const k = mx > mn ? 255 / (mx - mn) : 0;
+      const invert = page.t262 && page.t262[0] === 0;
+      rgba = new Uint8ClampedArray(w * h * 4);
+      for (let i = 0; i < arr.length; i++) {
+        let g = (arr[i] - mn) * k; if (invert) g = 255 - g;
+        rgba[i*4] = rgba[i*4+1] = rgba[i*4+2] = g; rgba[i*4+3] = 255;
+      }
+    } else {
+      rgba = new Uint8ClampedArray(UTIF.toRGBA8(page).buffer);
+    }
+    const cv = document.createElement('canvas');
+    cv.width = w; cv.height = h;
+    cv.getContext('2d').putImageData(new ImageData(rgba, w, h), 0, 0);
+    cv.naturalWidth = w; cv.naturalHeight = h;
+    return cv;
+  } catch (err) {
+    console.error('TIFF decode failed:', err);
+    return { failed: true, naturalWidth: 0, error: err.message };
+  }
+}
+
+function loadImage(url) {
+  return new Promise(res => {
+    const img = new Image();
+    img.onload = () => res(img);
+    img.onerror = () => { img.failed = true; res(img); };
+    img.src = url;
+  });
+}
+
+function className(c) {
+  const i = Number(c);
+  return Number.isInteger(i) && classNames[i] ? classNames[i] : String(c);
+}
+
+// Returns [{label, colorKey, box:[x1,y1,x2,y2]} or {label, colorKey, poly:[[x,y],...]}] in pixels
+function parseLabel(name, text, W, H) {
+  const e = ext(name);
+  try {
+    if (e === 'json') return parseLabelMe(JSON.parse(text));
+    if (e === 'xml') return parseVOC(text);
+  } catch (err) { return []; }
+  // YOLO txt / csv
+  const out = [];
+  for (const line of text.split(/\r?\n/)) {
+    const t = line.trim().split(/[\s,]+/).filter(Boolean);
+    if (t.length < 5 || !t.every(v => !isNaN(Number(v)))) continue;
+    const c = t[0], v = t.slice(1).map(Number);
+    const norm = v.every(x => x <= 1.5);
+    const sx = norm ? W : 1, sy = norm ? H : 1;
+    if (v.length === 4 || v.length === 5) {        // class cx cy w h [conf]
+      const [cx, cy, w, h] = v;
+      out.push({ label: className(c), colorKey: c, box: [(cx - w/2)*sx, (cy - h/2)*sy, (cx + w/2)*sx, (cy + h/2)*sy] });
+    } else if (v.length >= 6 && v.length % 2 === 0) { // class x1 y1 x2 y2 ... (polygon)
+      const poly = [];
+      for (let i = 0; i < v.length; i += 2) poly.push([v[i]*sx, v[i+1]*sy]);
+      out.push({ label: className(c), colorKey: c, poly });
+    }
+  }
+  return out;
+}
+
+function parseLabelMe(j) {
+  if (!Array.isArray(j.shapes)) return [];
+  return j.shapes.map(s => {
+    const p = s.points || [];
+    if (s.shape_type === 'rectangle' && p.length >= 2) {
+      return { label: s.label, colorKey: s.label, box: [Math.min(p[0][0],p[1][0]), Math.min(p[0][1],p[1][1]), Math.max(p[0][0],p[1][0]), Math.max(p[0][1],p[1][1])] };
+    }
+    return { label: s.label, colorKey: s.label, poly: p };
+  });
+}
+
+function parseVOC(text) {
+  const doc = new DOMParser().parseFromString(text, 'application/xml');
+  return [...doc.querySelectorAll('object')].map(o => {
+    const g = t => Number(o.querySelector('bndbox > ' + t)?.textContent);
+    const label = o.querySelector('name')?.textContent || '?';
+    return { label, colorKey: label, box: [g('xmin'), g('ymin'), g('xmax'), g('ymax')] };
+  });
+}
+
+const colorMap = new Map();
+function colorFor(key) {
+  key = String(key);
+  if (!colorMap.has(key)) {
+    const n = Number(key);
+    colorMap.set(key, COLORS[(Number.isInteger(n) ? n : colorMap.size) % COLORS.length]);
+  }
+  return colorMap.get(key);
+}
+
+let lastDraw = null;
+function draw(img, objects) {
+  lastDraw = { img, objects };
+  const c = $('canvas'), ctx = c.getContext('2d');
+  // Large images would exceed the browser's canvas limit and render black: scale them down.
+  const MAX = 4096;
+  const s = Math.min(1, MAX / img.naturalWidth, MAX / img.naturalHeight);
+  c.width = Math.round(img.naturalWidth * s);
+  c.height = Math.round(img.naturalHeight * s);
+  ctx.setTransform(1, 0, 0, 1, 0, 0);
+  ctx.drawImage(img, 0, 0, c.width, c.height);
+  if (!$('showBoxes').checked) return;
+  ctx.setTransform(s, 0, 0, s, 0, 0);
+  const lw = Math.max(2, Math.round(c.width / 400)) / s;
+  const fs = Math.max(12, Math.round(c.width / 60)) / s;
+  ctx.lineWidth = lw;
+  ctx.font = `600 ${fs}px system-ui, sans-serif`;
+  for (const o of objects) {
+    const col = colorFor(o.colorKey);
+    ctx.strokeStyle = col;
+    let lx, ly;
+    if (o.box) {
+      const [x1, y1, x2, y2] = o.box;
+      ctx.strokeRect(x1, y1, x2 - x1, y2 - y1);
+      lx = x1; ly = y1;
+    } else if (o.poly && o.poly.length) {
+      ctx.beginPath();
+      o.poly.forEach(([x, y], i) => i ? ctx.lineTo(x, y) : ctx.moveTo(x, y));
+      ctx.closePath();
+      ctx.fillStyle = col + '33';
+      ctx.fill();
+      ctx.stroke();
+      [lx, ly] = o.poly[0];
+    } else continue;
+    const tw = ctx.measureText(o.label).width + 8;
+    const ty = ly - fs - 4 < 0 ? ly : ly - fs - 4;
+    ctx.fillStyle = col;
+    ctx.fillRect(lx, ty, tw, fs + 4);
+    ctx.fillStyle = '#fff';
+    ctx.fillText(o.label, lx + 4, ty + fs);
+  }
+}
+
+function listObjects(objects) {
+  const el = $('objList');
+  if (!objects.length) { el.innerHTML = '<span style="color:var(--muted)">No drawable objects</span>'; return; }
+  const counts = {};
+  objects.forEach(o => { counts[o.label] = counts[o.label] || { n: 0, key: o.colorKey }; counts[o.label].n++; });
+  el.innerHTML = `<div style="margin-bottom:4px">${objects.length} total</div>` +
+    Object.entries(counts).map(([l, { n, key }]) =>
+      `<div class="obj"><span class="swatch" style="background:${colorFor(key)}"></span>${escapeHtml(l)} × ${n}</div>`).join('');
+}
+
+function escapeHtml(s) { return String(s).replace(/[&<>"']/g, ch => ({ '&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;' }[ch])); }
+
+function go(delta) {
+  const n = Math.min(Math.max(idx + delta, 0), items.length - 1);
+  if (n !== idx) { idx = n; show(); }
+}
+
+$('prevBtn').onclick = () => go(-1);
+$('nextBtn').onclick = () => go(1);
+$('jump').onchange = e => { const n = parseInt(e.target.value, 10) - 1; if (n >= 0 && n < items.length) { idx = n; show(); } else e.target.value = idx + 1; };
+$('showBoxes').onchange = () => lastDraw && draw(lastDraw.img, lastDraw.objects);
+$('onlyMatched').onchange = rebuild;
+document.addEventListener('keydown', e => {
+  if (e.target.tagName === 'INPUT' && e.target.type === 'number') return;
+  if (e.key === 'ArrowRight' || e.key === 'd') go(1);
+  if (e.key === 'ArrowLeft' || e.key === 'a') go(-1);
+});
+</script>
+</body>
+</html>
